@@ -1,0 +1,8 @@
+# Optional: ESPHome Device Builder „Kontrolle übernehmen“ / Adopt.
+# Zeigt auf das öffentliche Repo SmartHome-yourself/barcode-scanner-for-esphome.
+# Nur einhängen, wenn die Firmware bewusst aus dem veröffentlichten Stand
+# stammen soll. In barcode.yaml bewusst nicht enthalten, damit ein lokal
+# gebautes Gerät nicht zum Übernehmen dieses Stands aufgefordert wird.
+dashboard_import:
+  package_import_url: github://SmartHome-yourself/barcode-scanner-for-esphome/barcode.yaml@main
+  import_full_config: false

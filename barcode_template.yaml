@@ -1,23 +1,23 @@
+# Vorlage für die eigene Geräte-YAML (lokale Dateien neben dieser Datei).
+# Für den Einbau aus GitHub siehe README-HACS.md.
+# Produktsuche, Einkaufsliste und Datenbank erledigt die HACS-Integration
+# "SHYS Barcode Scanner" in Home Assistant.
 substitutions:
   name: "barcode-scanner"
   friendly_name: "Barcode Scanner"
-
-  # Query ID für opentindb (https://opengtindb.org/api.php)
-  rest_opentindb_queryid: "400000000"
-
-  # I2C-Pins fürs Display
-  display_i2c_sda: GPIO21
-  display_i2c_scl: GPIO22
-
-  # I2C-Adresse des OLED Displays
-  ssd1306_i2c_address: "0x3C"
-
-  # UART-Pins für den Barcode-Scanner
-  uart_tx_pin: GPIO09
-  uart_rx_pin: GPIO10
-
-  # Pin des Buzzer/Beeper
-  beeper_pin: GPIO16
+  # uart_baud_rate: "57600"   # falls der GM60 nicht auf 9600 steht
 
 packages:
-  barcode: github://SmartHome-yourself/barcode-scanner-for-esphome/barcode.yaml@main
+  barcode: !include barcode.yaml
+  # Genau EINEN Buzzer wählen:
+  buzzer: !include packages/buzzer-passive.yaml    # passiver Piezo (Töne per PWM)
+  # buzzer: !include packages/buzzer-active.yaml   # aktiver Piezo
+  # buzzer: !include packages/buzzer-none.yaml     # kein Buzzer verbaut
+  # Mit OLED: nächste Zeile einkommentieren
+  # display: !include packages/display.yaml
+  # Device-Builder-"Adopt" auf das Upstream-Repo (nur für veröffentlichte Stände)
+  # dashboard_import: !include packages/dashboard_import.yaml
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password

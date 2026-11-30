@@ -1,339 +1,282 @@
+# =====================================================================
+#  Barcode-Scanner für ESPHome (SmartHome-yourself) – v3.0 (HACS)
+#
+#  Der ESP32 ist nur noch der Scanner:
+#    GM60 liest Code per UART -> Plausibilitätsprüfung + Doppelscan-Sperre
+#    -> Event "esphome.barcode_scanned" an Home Assistant.
+#  Die Integration "SHYS Barcode Scanner" (HACS) sucht das Produkt
+#  (lokale Datenbank zuerst, dann Open Food Facts / ean-suche.net),
+#  setzt es auf die To-do-Liste und meldet das Ergebnis per Aktion
+#  "show_result" zurück (Anzeige + Piep).
+#
+#  Kein HTTP, kein JSON, keine API-Keys auf dem ESP. Ändert sich eine API,
+#  reicht ein Update der HACS-Integration, der ESP muss nicht neu geflasht
+#  werden.
+#
+#  Pflicht: genau EIN Buzzer-Paket einbinden
+#    packages/buzzer-active.yaml   (aktiver Piezo, piept bei HIGH)
+#    packages/buzzer-passive.yaml  (passiver Piezo, Töne per PWM/RTTTL)
+#    packages/buzzer-none.yaml     (kein Buzzer verbaut)
+#  Optional: packages/display.yaml (SSD1306 128x64 OLED)
+# =====================================================================
+
 substitutions:
+  # Gerätename (Hostname) und Anzeigename in Home Assistant
   name: "barcode-scanner"
   friendly_name: "Barcode Scanner"
 
-  # Query ID für opentindb (https://opengtindb.org/api.php)
-  rest_opentindb_queryid: "400000000"
-
-  # I2C-Pins fürs Display
-  display_i2c_sda: GPIO21
-  display_i2c_scl: GPIO22
-
-  # I2C-Adresse des OLED Displays
-  ssd1306_i2c_address: "0x3C"
-
-  # UART-Pins für den Barcode-Scanner
-  uart_tx_pin: GPIO09
+  # GM60-Scanner (UART, Sicht des ESP: TX -> Scanner-RX, RX -> Scanner-TX).
+  # GPIO9/10 entsprechen der Original-Platine. Die Compile-Warnung
+  # "might already be used by the flash interface" ist dort bekannt.
+  uart_tx_pin: GPIO9
   uart_rx_pin: GPIO10
+  # GM60 ab Werk meist 9600 Baud, manche Module sind auf 57600 eingestellt.
+  uart_baud_rate: "9600"
 
-  # Pin des Buzzer/Beeper
+  # Buzzer (aktiv oder passiv, je nach eingebundenem Paket)
   beeper_pin: GPIO16
 
-esp32:
-  board: wemos_d1_mini32
+  # I2C für das optionale OLED (nur relevant mit packages/display.yaml)
+  i2c_sda_pin: GPIO21
+  i2c_scl_pin: GPIO22
+  ssd1306_i2c_address: "0x3C"
 
-# ----------------------------------
-# ----       CONFIG END         ----
-# ----------------------------------
+  # Gleichen Code innerhalb dieser Zeit (ms) nur einmal senden
+  ean_debounce_ms: "3000"
+  # Kommt in dieser Zeit (ms) keine Antwort von Home Assistant, Fehler-Piep
+  result_timeout_ms: "25000"
 
 esphome:
   name: "${name}"
-  name_add_mac_suffix: true
+  friendly_name: "${friendly_name}"
+  # false, damit der ESPHome Device Builder das Gerät findet und den
+  # Online-Status anzeigt (Hostname = ${name}, ohne MAC-Anhang).
+  name_add_mac_suffix: false
+  min_version: "2026.10.0"
   project:
     name: smarthomeyourself.barcodescanner
-    version: "1.0"
+    version: "3.0"
   on_boot:
     then:
-      - lambda: id(last_ean).publish_state("Scan Barcode");
+      - script.execute: reset_display
 
-dashboard_import:
-  package_import_url: github://SmartHome-yourself/barcode-scanner-for-esphome/barcode.yaml@main
-  import_full_config: false
-
-ota:
-  - platform: esphome
-
-api:
-  services:
-    - service: request_ean
-      variables:
-        eancode: string
-      then:
-        - script.execute:
-            id: request_ean
-            ean: !lambda return eancode.c_str();
-
-wifi:
-  ap:
-    password: "12345678"
-    
-improv_serial:
-
-captive_portal:
+esp32:
+  board: wemos_d1_mini32
+  framework:
+    type: esp-idf
 
 logger:
   hardware_uart: UART0
 
-# ---------------------------------------------
+api:
+  actions:
+    # Ergebnis von Home Assistant (Integration "SHYS Barcode Scanner").
+    # In HA: esphome.<name>_show_result, z. B. esphome.barcode_scanner_show_result
+    # status: ok | unknown | duplicate | error
+    - action: show_result
+      variables:
+        status: string
+        ean: string
+        brand: string
+        product: string
+      then:
+        - script.stop: result_timeout
+        - lambda: |-
+            id(last_ean).publish_state(ean);
+            id(last_brand).publish_state(brand);
+            if (!product.empty()) {
+              id(last_product).publish_state(product);
+            } else if (status == "unknown") {
+              id(last_product).publish_state("Unbekannt - bitte anlernen");
+            } else if (status == "error") {
+              id(last_product).publish_state("Fehler");
+            } else {
+              id(last_product).publish_state("");
+            }
+            id(last_status).publish_state(status);
+        - if:
+            condition:
+              lambda: return status == "ok" || status == "duplicate";
+            then:
+              - script.execute: beep_ok
+            else:
+              - if:
+                  condition:
+                    lambda: return status == "unknown";
+                  then:
+                    - script.execute: beep_unknown
+                  else:
+                    - script.execute: beep_error
+        - script.execute: reset_display_later
+
+    # Zum Testen ohne Scanner: in HA "ESPHome: barcode_scanner_simulate_scan"
+    - action: simulate_scan
+      variables:
+        code: string
+      then:
+        - script.execute:
+            id: handle_scan
+            raw: !lambda return code;
+
+ota:
+  - platform: esphome
+
+wifi:
+  # WLAN-Daten kommen aus der eigenen Geräte-YAML (!secret) oder dem Web-Installer.
+  # Ohne WLAN startet ein Hotspot zur Einrichtung.
+  ap:
+    password: "12345678"
+
+captive_portal:
+
+improv_serial:
+
+# ---------------------------------------------------------------------
 
 globals:
-  - id: xpos_ean
-    type: int
+  - id: last_code            # zuletzt gesendeter Code (Doppelscan-Sperre)
+    type: std::string
+  - id: last_scan_ms
+    type: uint32_t
     initial_value: "0"
-  - id: xpos_brand
-    type: int
-    initial_value: "0"
-  - id: xpos_prod
-    type: int
+  - id: last_invalid_log_ms
+    type: uint32_t
     initial_value: "0"
 
 text_sensor:
   - platform: template
-    id: barcode_scanner
-    name: "${friendly_name} Sensor"
-    on_value:
-      then:
-        - if:
-            condition:
-              - lambda: 'return id(barcode_scanner).state != "unknown";'
-            then:
-              - script.execute: 
-                  id: request_ean
-                  ean: !lambda return x.c_str();
-
-  - platform: template
     id: last_ean
-    name: "${friendly_name} EAN"
+    name: "EAN"
   - platform: template
     id: last_brand
-    name: "${friendly_name} Brand"
+    name: "Brand"
   - platform: template
     id: last_product
-    name: "${friendly_name} Product"
-
+    name: "Product"
+  - platform: template
+    id: last_status
+    name: "Scan Status"
+    entity_category: diagnostic
 
 uart:
   id: uart_bus
-  baud_rate: 9600
+  baud_rate: ${uart_baud_rate}
   tx_pin: "${uart_tx_pin}"
-  rx_pin: "${uart_rx_pin}"
+  rx_pin:
+    number: "${uart_rx_pin}"
+    mode:
+      input: true
+      pullup: true
   debug:
-    direction: BOTH
+    # Der GM60 schickt jeden Barcode als Text, abgeschlossen mit CR (bzw. CRLF).
+    direction: RX
     dummy_receiver: true
     after:
-      delimiter: "\n"
+      delimiter: "\r"
+      timeout: 250ms
+      bytes: 64
     sequence:
-      - lambda: UARTDebug::log_string(direction, bytes);
-      - text_sensor.template.publish:
-          id: barcode_scanner
-          state: !lambda |
-            std::string s(bytes.begin(), bytes.end());
-            return s;
+      - lambda: id(handle_scan).execute(std::string(bytes.begin(), bytes.end()));
 
-
-font:
-  - file: "_fonts/arial.ttf"
-    id: arial_font_18
-    size: 18
-  - file: "_fonts/arial.ttf"
-    id: arial_font
-    size: 20
-    glyphs: ß!?"%()+*=,-_.:°ø0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZÄÜÖ abcdefghijklmnopqrstuvwxyzäüö€@<>/
-
-i2c:
-  sda: "${display_i2c_sda}"
-  scl: "${display_i2c_scl}"
-  scan: false
-  frequency: 400kHz
-  id: i2c_bus
-
-display:
-  - platform: ssd1306_i2c
-    model: "SSD1306 128x64"
-    address: "${ssd1306_i2c_address}"
-    update_interval: 250ms
-    lambda: |-
-      it.print(id(xpos_ean), 0, id(arial_font_18), id(last_ean).state.c_str());
-      it.print(id(xpos_brand), 19, id(arial_font), id(last_brand).state.c_str());
-      it.print(id(xpos_prod), 40, id(arial_font), id(last_product).state.c_str());
-
-      int x_start, y_start, height;
-      int brand_width, prod_width, ean_width;
-      it.get_text_bounds(0, 0, id(last_ean).state.c_str(), id(arial_font), TextAlign::TOP_LEFT, &x_start, &y_start, &ean_width, &height);
-      it.get_text_bounds(0, 0, id(last_brand).state.c_str(), id(arial_font), TextAlign::TOP_LEFT, &x_start, &y_start, &brand_width, &height);
-      it.get_text_bounds(0, 0, id(last_product).state.c_str(), id(arial_font), TextAlign::TOP_LEFT, &x_start, &y_start, &prod_width, &height);
-
-      if (id(xpos_ean) > (-1*ean_width)-30 && ean_width>128) {
-        id(xpos_ean) -= 10;
-      } else {
-        id(xpos_ean) = 0;
-      }
-
-      if (id(xpos_brand) > (-1*brand_width)-30 && brand_width>128) {
-        id(xpos_brand) -= 10;
-      } else {
-        id(xpos_brand) = 0;
-      }
-
-      int prod_len = strlen(id(last_product).state.c_str());
-      if (id(xpos_prod) > (-1*prod_width)-30 && prod_width>128) {
-        id(xpos_prod) -= 10;
-      } else {
-        id(xpos_prod) = 0;
-      }
-
-switch:
-  - platform: gpio
-    name: "${friendly_name} Buzzer"
-    pin: "${beeper_pin}"
-    id: beeper
-
-http_request:
-  useragent: esphome/barcodescanner
-  timeout: 10s
-  id: http_request_data
-  verify_ssl: false
-  
 script:
-  - id: request_ean
+  # -------------------------------------------------------------------
+  # Scan prüfen und an Home Assistant schicken.
+  # Erlaubt sind EAN/GTIN UND eigene Codes (QR/Sticker für die lokale
+  # Datenbank): 4..32 druckbare ASCII-Zeichen, keine Steuerzeichen.
+  # Die EAN-Prüfziffer prüft die HACS-Integration.
+  # -------------------------------------------------------------------
+  - id: handle_scan
+    mode: queued
+    max_runs: 3
     parameters:
-      ean: std::string
-    mode: restart
+      raw: std::string
     then:
-      - switch.turn_on: beeper
-      - delay: 50ms
-      - switch.turn_off: beeper
-      - script.execute: 
-          id: getEanData
-          ean: !lambda return ean.c_str();
-      - delay: 500ms
-      - text_sensor.template.publish:
-          id: barcode_scanner
-          state: unknown
+      - lambda: |-
+          // Leerzeichen und CR/LF am Anfang/Ende entfernen
+          const char *ws = " \t\r\n";
+          const size_t b = raw.find_first_not_of(ws);
+          const std::string s = (b == std::string::npos)
+              ? "" : raw.substr(b, raw.find_last_not_of(ws) - b + 1);
 
-  - id: getEanData
-    parameters:
-      ean: std::string
+          bool ok = s.size() >= 4 && s.size() <= 32;
+          for (char c : s) {
+            if (c < 0x20 || c > 0x7E) ok = false;  // nur druckbares ASCII
+          }
+
+          const uint32_t now = millis();
+          if (!ok) {
+            // Rauschen auf der Leitung nicht im Sekundentakt loggen
+            if (now - id(last_invalid_log_ms) >= 10000) {
+              ESP_LOGW("scan", "Ungültigen Code ignoriert (%u Bytes)", (unsigned) s.size());
+              id(last_invalid_log_ms) = now;
+            }
+            return;
+          }
+          if (s == id(last_code) && now - id(last_scan_ms) < ${ean_debounce_ms}) {
+            ESP_LOGD("scan", "Doppelscan ignoriert: %s", s.c_str());
+            return;
+          }
+          ESP_LOGI("scan", "Code: %s", s.c_str());
+          id(last_code) = s;
+          id(last_scan_ms) = now;
+          id(send_scan).execute(s);
+
+  - id: send_scan
     mode: restart
+    parameters:
+      code: std::string
     then:
-      - script.execute: clearProductData
+      - script.stop: reset_display_later
       - lambda: |-
-          ESP_LOGD("getEanData", "Scanned EAN: %s\n", ean);
-      - lambda: id(last_ean).publish_state(ean);
-      - script.execute: 
-          id: refreshProductNameOpenfoodfacts
-          ean: !lambda return ean.c_str();
-      - lambda: |-
-          ESP_LOGD("getEanData", "Openfoodfacts result: %s\n", id(last_product).state.c_str());
-      - delay: 500ms
+          id(last_ean).publish_state(code);
+          id(last_brand).publish_state("");
+          id(last_product).publish_state("Suche ...");
+          id(last_status).publish_state("scanned");
       - if:
           condition:
-            or:
-              - text_sensor.state:
-                  id: last_product
-                  state: 'null'
-              - text_sensor.state:
-                  id: last_product
-                  state: ''
+            api.connected:
           then:
-            - script.execute: 
-                id: refreshProductNameOpenTin
-                ean: !lambda return ean.c_str();
-            - lambda: |-
-                ESP_LOGD("getEanData", "OpenTinDb result: %s\n", id(last_product).state.c_str());
-
-      - if:
-          condition:
-            text_sensor.state:
-              id: last_product
-              state: 'null'
-          then:
-              - switch.turn_on: beeper
-              - delay: 800ms
-              - switch.turn_off: beeper
+            # Events brauchen KEINE Freigabe "Aktionen ausführen" in HA
+            - homeassistant.event:
+                event: esphome.barcode_scanned
+                data:
+                  ean: !lambda return code;
+                  device: "${name}"
+            - script.execute: result_timeout
           else:
-              - switch.turn_on: beeper
-              - delay: 50ms
-              - switch.turn_off: beeper
+            - logger.log:
+                level: WARN
+                format: "Keine Verbindung zu Home Assistant – Scan nicht gesendet"
+            - lambda: |-
+                id(last_product).publish_state("Keine Verbindung zu HA");
+                id(last_status).publish_state("error");
+            - script.execute: beep_error
+            - script.execute: reset_display_later
 
+  # Keine Antwort von HA (Integration nicht installiert / Fehler)
+  - id: result_timeout
+    mode: restart
+    then:
+      - delay: ${result_timeout_ms}ms
+      - logger.log:
+          level: WARN
+          format: "Keine Antwort von Home Assistant (Integration SHYS Barcode Scanner installiert?)"
+      - lambda: |-
+          id(last_product).publish_state("Keine Antwort von HA");
+          id(last_status).publish_state("error");
+      - script.execute: beep_error
+      - script.execute: reset_display_later
+
+  # Anzeige nach 10 s zurücksetzen
+  - id: reset_display_later
+    mode: restart
+    then:
       - delay: 10s
-      - script.execute: clearProductData
-      - lambda: id(last_ean).publish_state("Scan Barcode");
+      - script.execute: reset_display
 
-
-  - id: clearProductData
-    mode: restart
-    then: 
-      - lambda: id(last_ean).publish_state("");
-      - lambda: id(last_brand).publish_state("");
-      - lambda: id(last_product).publish_state("");
-      
-  - id: refreshProductNameOpenTin
-    mode: restart
-    parameters:
-      ean: std::string
+  - id: reset_display
     then:
-      - http_request.get:
-          url: !lambda |-
-                  return (std::string) "https://opengtindb.org/?ean=" + ean + "&cmd=query&queryid=${rest_opentindb_queryid}";
-          on_response:
-            then:
-              - lambda: |-
-                  char delimiter[] = "\n";
-                  char *ptr;
-                  ptr = strtok((char*)id(http_request_data).get_string(), delimiter);
-                  ESP_LOGD("opengtin", "ptr: %s\n", ptr);
-                  int i = 0;
-                  char *name_line = NULL;
-                  char *vendor_line = NULL;
-                  while(ptr != NULL) {
-                    if(i == 4){
-                      name_line = ptr;
-                    }
-                    if(i == 5){
-                      vendor_line = ptr;
-                    }                    
-                    ptr = strtok(NULL, delimiter);
-                    i++;
-                  }
-                  ptr = strtok(name_line, {"="});
-                  i=0;
-                  while(ptr != NULL) {
-                    if(i == 1){
-                      ESP_LOGD("opengtin", "Name: %s\n", ptr);
-                      id(last_product).publish_state(ptr);
-                    }                    
-                    ptr = strtok(NULL, delimiter);
-                    i++;
-                  }
-                  ptr = strtok(vendor_line, {"="});
-                  i=0;
-                  while(ptr != NULL) {
-                    if(i == 1){
-                      ESP_LOGD("opengtin", "Firma: %s\n", ptr);
-                      id(last_brand).publish_state(ptr);
-                    }                    
-                    ptr = strtok(NULL, delimiter);
-                    i++;
-                  }
-
-  - id: refreshProductNameOpenfoodfacts
-    mode: restart
-    parameters:
-      ean: std::string
-    then:
-      - http_request.get:
-          headers:
-            Content-Type: application/json          
-          url: !lambda |-      
-            std::string url = "https://world.openfoodfacts.org/api/v2/product/" + ean + "?fields=brands,product_name,code";
-            ESP_LOGD("openFood", "API: %s\n", url.c_str());
-            return url;
-
-          on_response:
-            then:
-              - if:
-                  condition:
-                     lambda: |-
-                        return status_code == 200;
-                  then:              
-                    - lambda: |-
-                        char *ptr;
-                        ptr = (char*)id(http_request_data).get_string();
-                        ESP_LOGD("custom", "ptr: %s\n", ptr);
-                        json::parse_json(ptr, [](JsonObject root) {
-                          std::string jsonStr;
-                          id(last_brand).publish_state(root["product"]["brands"]);
-                          id(last_product).publish_state(root["product"]["product_name"]);
-                        });
-                  
+      - lambda: |-
+          id(last_ean).publish_state("Scan Barcode");
+          id(last_brand).publish_state("");
+          id(last_product).publish_state("");
